@@ -1,306 +1,483 @@
-import yfinance as yf
-import pandas as pd
+# intraday.py — AI-powered intraday engine with Gemini analysis
+
+import os, json, re, asyncio, time, warnings
 import numpy as np
+import pandas as pd
+import requests
+import pytz
 from fastapi import APIRouter, HTTPException
 from datetime import datetime
-import pytz
-import asyncio
 
-router = APIRouter()
-IST = pytz.timezone("Asia/Kolkata")
+warnings.filterwarnings("ignore")
 
-# ---------------- SYMBOL FIX ---------------- #
+router      = APIRouter()
+IST         = pytz.timezone("Asia/Kolkata")
+GROQ_KEY    = os.getenv("GROQ_API_KEY", "")
+
+# ── Persistent session (avoids rate limits) ───────────────────
+session = requests.Session()
+session.headers.update({
+    "User-Agent":  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Accept":      "application/json",
+    "Referer":     "https://finance.yahoo.com/",
+})
+
+# ── Symbol map ────────────────────────────────────────────────
+SYMBOL_MAP = {
+    "NIFTY":      "^NSEI",
+    "NIFTY50":    "^NSEI",
+    "BANKNIFTY":  "^NSEBANK",
+    "SENSEX":     "^BSESN",
+    "NIFTYIT":    "^CNXIT",
+    "HDFC":       "HDFCBANK.NS",
+    "TATA":       "TATAMOTORS.NS",
+}
 
 def _nse(symbol: str) -> str:
-    """Convert symbols to correct Yahoo Finance tickers"""
+    s = symbol.upper().strip()
+    if s in SYMBOL_MAP:
+        return SYMBOL_MAP[s]
+    if s.startswith("^"):
+        return s
+    return s.replace(".NS", "") + ".NS"
 
-    sym = symbol.upper()
+def _is_market_open() -> bool:
+    now = datetime.now(IST)
+    if now.weekday() >= 5:
+        return False
+    h, m = now.hour, now.minute
+    return (h > 9 or (h == 9 and m >= 15)) and (h < 15 or (h == 15 and m <= 30))
 
-    mapping = {
-        "NIFTY": "^NSEI",
-        "NIFTY50": "^NSEI",
-        "BANKNIFTY": "^NSEBANK",
-        "HDFC": "HDFCBANK.NS"
-    }
+# ── Fetch OHLCV via direct Yahoo v8 API ──────────────────────
+def _fetch_ohlcv(ticker: str, interval: str = "5m") -> pd.DataFrame:
+    range_map = {"1m": "1d", "2m": "1d", "5m": "5d",
+                 "15m": "5d", "30m": "5d", "60m": "30d"}
+    rng = range_map.get(interval, "5d")
 
-    if sym in mapping:
-        return mapping[sym]
+    # Try direct API first
+    url = (f"https://query2.finance.yahoo.com/v8/finance/chart/{ticker}"
+           f"?interval={interval}&range={rng}")
+    for attempt in range(3):
+        try:
+            r    = session.get(url, timeout=15)
+            if r.status_code != 200 or not r.text.strip():
+                time.sleep(1.5)
+                continue
+            data = r.json()
+            res  = data.get("chart", {}).get("result", [])
+            if not res:
+                break
+            ts = res[0].get("timestamp", [])
+            q  = res[0]["indicators"]["quote"][0]
+            if len(ts) < 5:
+                break
+            rows = []
+            for i, t in enumerate(ts):
+                c = q.get("close", [])[i] if i < len(q.get("close", [])) else None
+                if c is None:
+                    continue
+                rows.append({
+                    "Date":   datetime.utcfromtimestamp(t),
+                    "Open":   float(q.get("open",   [])[i] or c),
+                    "High":   float(q.get("high",   [])[i] or c),
+                    "Low":    float(q.get("low",    [])[i] or c),
+                    "Close":  float(c),
+                    "Volume": float(q.get("volume", [])[i] or 0),
+                })
+            if len(rows) < 5:
+                break
+            df = pd.DataFrame(rows).set_index("Date")
+            df.index = pd.to_datetime(df.index)
+            return df.dropna()
+        except Exception as e:
+            print(f"[Intraday] Attempt {attempt+1} failed: {e}")
+            time.sleep(1.5)
 
-    if sym.startswith("^"):
-        return sym
+    # Fallback: yfinance
+    try:
+        import yfinance as yf
+        t   = yf.Ticker(ticker, session=session)
+        df  = t.history(period="5d", interval=interval, auto_adjust=True)
+        if df is not None and not df.empty and len(df) >= 5:
+            df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
+            if hasattr(df.index, "tz") and df.index.tz is not None:
+                df.index = df.index.tz_convert(None)
+            return df.dropna()
+    except Exception as e:
+        print(f"[Intraday] yfinance fallback failed: {e}")
 
-    return f"{sym}.NS"
+    return None
 
+# ── Indicators ────────────────────────────────────────────────
+def _ema(s: pd.Series, p: int) -> pd.Series:
+    return s.ewm(span=p, adjust=False).mean()
 
-# ---------------- EMA ---------------- #
+def _rsi(close: pd.Series, p=14) -> pd.Series:
+    d    = close.diff()
+    gain = d.clip(lower=0).rolling(p).mean()
+    loss = (-d.clip(upper=0)).rolling(p).mean()
+    return 100 - (100 / (1 + gain / loss.replace(0, np.nan)))
 
-def _ema(series, p):
-    return series.ewm(span=p, adjust=False).mean()
-
-
-# ---------------- RSI ---------------- #
-
-def _rsi(close, period=14):
-    delta = close.diff()
-    gain = delta.clip(lower=0).rolling(period).mean()
-    loss = (-delta.clip(upper=0)).rolling(period).mean()
-    rs = gain / loss.replace(0, np.nan)
-    return 100 - (100 / (1 + rs))
-
-
-# ---------------- VWAP ---------------- #
-
-def _vwap(df):
-    tp = (df["High"] + df["Low"] + df["Close"]) / 3
-    # Use timezone localized or normalized dates for groupby
-    dates = df.index.tz_convert("Asia/Kolkata").date if df.index.tz is not None else df.index.date
+def _vwap(df: pd.DataFrame) -> pd.Series:
+    tp    = (df["High"] + df["Low"] + df["Close"]) / 3
+    dates = df.index.date
     return (tp * df["Volume"]).groupby(dates).cumsum() / df["Volume"].groupby(dates).cumsum()
 
+def _macd(close: pd.Series):
+    m = _ema(close, 12) - _ema(close, 26)
+    s = _ema(m, 9)
+    return m, s, m - s
 
-# ---------------- MACD ---------------- #
+def _supertrend(df: pd.DataFrame, p=10, mult=3.0):
+    hl2 = (df["High"] + df["Low"]) / 2
+    tr  = pd.concat([df["High"]-df["Low"],
+                     (df["High"]-df["Close"].shift()).abs(),
+                     (df["Low"] -df["Close"].shift()).abs()], axis=1).max(axis=1)
+    atr = tr.rolling(p).mean()
+    up  = hl2 + mult * atr
+    dn  = hl2 - mult * atr
+    st_dir = pd.Series(0, index=df.index)
+    for i in range(1, len(df)):
+        if   df["Close"].iloc[i] > up.iloc[i-1]: st_dir.iloc[i] =  1
+        elif df["Close"].iloc[i] < dn.iloc[i-1]: st_dir.iloc[i] = -1
+        else:                                     st_dir.iloc[i] = st_dir.iloc[i-1]
+    return st_dir
 
-def _macd(close):
-    ema12 = _ema(close, 12)
-    ema26 = _ema(close, 26)
-    macd = ema12 - ema26
-    signal = _ema(macd, 9)
-    hist = macd - signal
-    return macd, signal, hist
+# ── Gemini AI signal analysis ─────────────────────────────────
+GEMINI_PROMPT = """You are an advanced stock market intraday trading assistant specialized in Indian markets (NSE).
+Analyze the given stock data and provide a high-confidence trading decision.
 
+Input Data:
+{data}
 
-# ---------------- MAIN ANALYSIS ---------------- #
+Your Task:
+1. Identify current market trend (Bullish / Bearish / Sideways)
+2. Detect momentum using RSI and MACD
+3. Check price position relative to VWAP
+4. Identify breakout or breakdown conditions
+5. Analyze volume confirmation
+6. Detect candlestick strength
 
-def _analyze_intraday(symbol: str, interval: str = "5m"):
+Strict Rules:
+- Avoid false signals in sideways markets
+- Prefer breakout + volume confirmation trades
+- Avoid overbought BUY (RSI > 70) unless strong breakout
+- Avoid oversold SELL (RSI < 30) unless breakdown
+- Keep response actionable and trader-focused
 
-    ticker = _nse(symbol)
+Respond ONLY in this exact JSON format (no markdown):
+{{
+  "signal": "BUY or SELL or HOLD",
+  "confidence": number between 0-100,
+  "entry": number,
+  "target": number,
+  "stop_loss": number,
+  "risk_reward": number,
+  "trend": "Bullish or Bearish or Sideways",
+  "reason": ["reason 1", "reason 2", "reason 3"]
+}}"""
 
-    period = "5d"
-
+def _gemini_analyze(indicator_data: dict) -> dict | None:
+    """Uses Groq (Llama 3.1) — free and fast"""
+    if not GROQ_KEY:
+        return None
+    import requests as req
+    prompt = GEMINI_PROMPT.format(data=json.dumps(indicator_data, indent=2))
     try:
-
-        df = yf.download(
-            ticker,
-            period=period,
-            interval=interval,
-            progress=False,
-            auto_adjust=True,
-            threads=False
+        r = req.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"},
+            json={
+                "model": "llama-3.1-8b-instant",
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 1000,
+                "temperature": 0.1,
+            },
+            timeout=30,
         )
+        if r.status_code != 200:
+            print(f"[Groq] error {r.status_code}: {r.text[:200]}")
+            return None
+        raw = r.json()["choices"][0]["message"]["content"].strip()
+        raw = re.sub(r"```(?:json)?", "", raw).strip().strip("`")
+        s   = raw.find("{"); e = raw.rfind("}") + 1
+        return json.loads(raw[s:e]) if s != -1 else None
+    except Exception as e:
+        print(f"[Groq] error: {e}")
+        return None
 
-    except Exception:
-        raise ValueError(f"Failed to download data for {symbol}")
+# ── Core analysis ─────────────────────────────────────────────
+def _analyze(symbol: str, interval: str = "5m", use_ai: bool = True) -> dict:
+    ticker = _nse(symbol)
+    df     = _fetch_ohlcv(ticker, interval)
+    if df is None or len(df) < 10:
+        raise ValueError(f"Not enough intraday data for {symbol}. Market may be closed.")
 
-    if df.empty or len(df) < 20:
-        raise ValueError(f"Not enough intraday data for {symbol}")
-
-    df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
-
-    close = df["Close"]
-    high = df["High"]
-    low = df["Low"]
+    close  = df["Close"]
+    high   = df["High"]
+    low    = df["Low"]
     volume = df["Volume"]
 
-    # Indicators
+    # ── Compute all indicators ────────────────────────────────
+    ema9   = _ema(close, 9)
+    ema21  = _ema(close, 21)
+    ema50  = _ema(close, 50)
+    rsi    = _rsi(close)
+    vwap   = _vwap(df)
+    macd_l, macd_s, macd_h = _macd(close)
+    sma20  = close.rolling(20).mean()
+    std20  = close.rolling(20).std()
+    bb_u   = sma20 + 2 * std20
+    bb_l   = sma20 - 2 * std20
+    tr     = pd.concat([high-low, (high-close.shift()).abs(), (low-close.shift()).abs()], axis=1).max(axis=1)
+    atr    = tr.rolling(14).mean()
+    st_dir = _supertrend(df)
+    avg_vol = volume.rolling(20).mean()
 
-    ema9 = _ema(close, 9)
-    ema21 = _ema(close, 21)
+    # ── Latest values ─────────────────────────────────────────
+    p      = float(close.iloc[-1])
+    p_e9   = float(ema9.iloc[-1]);   p_e9p  = float(ema9.iloc[-2])
+    p_e21  = float(ema21.iloc[-1]);  p_e21p = float(ema21.iloc[-2])
+    p_rsi  = float(rsi.iloc[-1])
+    p_vwap = float(vwap.iloc[-1])
+    p_mh   = float(macd_h.iloc[-1]); p_mhp  = float(macd_h.iloc[-2])
+    p_bbu  = float(bb_u.iloc[-1]);   p_bbl  = float(bb_l.iloc[-1])
+    p_atr  = float(atr.iloc[-1])
+    p_st   = int(st_dir.iloc[-1])
+    p_vol  = float(volume.iloc[-1]); p_avgv = float(avg_vol.iloc[-1])
+    vol_surge = p_vol > p_avgv * 1.5 if p_avgv > 0 else False
 
-    rsi = _rsi(close)
+    day_high = float(high.max())
+    day_low  = float(low.min())
+    open_p   = float(df["Open"].iloc[0])
 
-    vwap = _vwap(df)
+    # ── Classic scoring (fallback if no AI) ───────────────────
+    buy_s = sell_s = 0
+    reasons_classic = []
 
-    macd_line, macd_sig, macd_hist = _macd(close)
-
-    # Current values
-
-    price = float(close.iloc[-1])
-    ema9_val = float(ema9.iloc[-1])
-    ema21_val = float(ema21.iloc[-1])
-    rsi_val = float(rsi.iloc[-1])
-    vwap_val = float(vwap.iloc[-1])
-    macd_val = float(macd_hist.iloc[-1])
-
-    buy_score = 0
-    sell_score = 0
-    reasons = []
-
-    # EMA logic
-
-    if ema9_val > ema21_val:
-        buy_score += 2
-        reasons.append("🟢 EMA 9 above EMA 21 — bullish momentum")
+    if p_e9p <= p_e21p and p_e9 > p_e21:
+        buy_s += 3; reasons_classic.append("🟢 EMA 9 crossed above EMA 21 — bullish crossover")
+    elif p_e9p >= p_e21p and p_e9 < p_e21:
+        sell_s += 3; reasons_classic.append("🔴 EMA 9 crossed below EMA 21 — bearish crossover")
+    elif p_e9 > p_e21:
+        buy_s += 1; reasons_classic.append("🟢 EMA 9 above EMA 21 — uptrend alignment")
     else:
-        sell_score += 2
-        reasons.append("🔴 EMA 9 below EMA 21 — bearish momentum")
+        sell_s += 1; reasons_classic.append("🔴 EMA 9 below EMA 21 — downtrend alignment")
 
-    # VWAP logic
-
-    if price > vwap_val:
-        buy_score += 2
-        reasons.append("🟢 Price above VWAP")
+    if p > p_vwap:
+        buy_s += 2; reasons_classic.append(f"🟢 Price ₹{p:.2f} above VWAP ₹{p_vwap:.2f}")
     else:
-        sell_score += 2
-        reasons.append("🔴 Price below VWAP")
+        sell_s += 2; reasons_classic.append(f"🔴 Price ₹{p:.2f} below VWAP ₹{p_vwap:.2f}")
 
-    # RSI logic
+    if p_rsi < 30:
+        buy_s += 3; reasons_classic.append(f"🟢 RSI oversold at {p_rsi:.1f}")
+    elif p_rsi > 70:
+        sell_s += 3; reasons_classic.append(f"🔴 RSI overbought at {p_rsi:.1f}")
 
-    if rsi_val < 30:
-        buy_score += 2
-        reasons.append("🟢 RSI oversold")
-
-    elif rsi_val > 70:
-        sell_score += 2
-        reasons.append("🔴 RSI overbought")
-
-    # MACD
-
-    if macd_val > 0:
-        buy_score += 1
-        reasons.append("🟢 MACD bullish")
+    if p_mhp < 0 and p_mh > 0:
+        buy_s += 2; reasons_classic.append("🟢 MACD histogram turned positive")
+    elif p_mhp > 0 and p_mh < 0:
+        sell_s += 2; reasons_classic.append("🔴 MACD histogram turned negative")
+    elif p_mh > 0:
+        buy_s += 1
     else:
-        sell_score += 1
-        reasons.append("🔴 MACD bearish")
+        sell_s += 1
 
-    # Final signal
+    if p_st == 1:
+        buy_s += 2; reasons_classic.append("🟢 Supertrend bullish")
+    elif p_st == -1:
+        sell_s += 2; reasons_classic.append("🔴 Supertrend bearish")
 
-    if buy_score > sell_score:
-        signal = "BUY"
-    elif sell_score > buy_score:
-        signal = "SELL"
+    if p <= p_bbl:
+        buy_s += 2; reasons_classic.append(f"🟢 Price at lower Bollinger Band ₹{p_bbl:.2f}")
+    elif p >= p_bbu:
+        sell_s += 2; reasons_classic.append(f"🔴 Price at upper Bollinger Band ₹{p_bbu:.2f}")
+
+    if vol_surge:
+        reasons_classic.append(f"⚡ Volume surge {p_vol/p_avgv:.1f}x average — confirms move")
+        if buy_s > sell_s: buy_s += 1
+        else:               sell_s += 1
+
+    total   = buy_s + sell_s or 1
+    c_signal = "BUY" if buy_s > sell_s else ("SELL" if sell_s > buy_s else "NEUTRAL")
+    c_conf   = int(min(95, (max(buy_s, sell_s) / total) * 100))
+
+    # ATR targets
+    entry = round(p, 2)
+    if c_signal == "BUY":
+        sl  = round(max(p_vwap - p_atr * 0.5, entry - p_atr * 1.5), 2)
+        t1  = round(entry + p_atr * 2, 2)
+        t2  = round(entry + p_atr * 3.5, 2)
+    elif c_signal == "SELL":
+        sl  = round(min(p_vwap + p_atr * 0.5, entry + p_atr * 1.5), 2)
+        t1  = round(entry - p_atr * 2, 2)
+        t2  = round(entry - p_atr * 3.5, 2)
     else:
-        signal = "NEUTRAL"
+        sl = t1 = t2 = entry
 
-    confidence = int(max(buy_score, sell_score) / (buy_score + sell_score + 1) * 100)
+    risk   = abs(entry - sl)
+    reward = abs(t1 - entry)
+    rr     = round(reward / risk, 2) if risk > 0 else 0
 
-    atr = float((high - low).rolling(14).mean().iloc[-1])
-
-    entry = round(price, 2)
-
-    if signal == "BUY":
-
-        stop = round(price - atr, 2)
-        target1 = round(price + atr * 1.5, 2)
-        target2 = round(price + atr * 2.5, 2)
-
-    elif signal == "SELL":
-
-        stop = round(price + atr, 2)
-        target1 = round(price - atr * 1.5, 2)
-        target2 = round(price - atr * 2.5, 2)
-
-    else:
-
-        stop = entry
-        target1 = entry
-        target2 = entry
-
-    return {
-
-        "symbol": symbol.upper(),
-        "ticker": ticker,
-        "interval": interval,
-        "signal": signal,
-        "confidence": confidence,
-
-        "current_price": entry,
-
-        "entry": entry,
-        "stop_loss": stop,
-        "target1": target1,
-        "target2": target2,
-
-        "rr_ratio": round((target1 - entry) / (entry - stop), 2) if entry != stop else 0,
-
-        "indicators": {
-            "rsi": round(rsi_val, 2),
-            "vwap": round(vwap_val, 2),
-            "ema9": round(ema9_val, 2),
-            "ema21": round(ema21_val, 2),
-            "macd_hist": round(macd_val, 3)
-        },
-
-        "day_stats": {
-            "open": round(float(df["Open"].iloc[0]), 2),
-            "high": round(float(high.max()), 2),
-            "low": round(float(low.min()), 2),
-            "change": round(price - float(df["Open"].iloc[0]), 2),
-            "change_pct": round((price - float(df["Open"].iloc[0])) / float(df["Open"].iloc[0]) * 100, 2)
-        },
-
-        "reasons": reasons,
-
-        "timestamp": datetime.now(IST).isoformat()
+    # ── Build indicator snapshot for Gemini ──────────────────
+    indicator_snapshot = {
+        "symbol":         symbol.upper(),
+        "interval":       interval,
+        "current_price":  round(p, 2),
+        "open":           round(open_p, 2),
+        "day_high":       round(day_high, 2),
+        "day_low":        round(day_low, 2),
+        "vwap":           round(p_vwap, 2),
+        "ema9":           round(p_e9, 2),
+        "ema21":          round(p_e21, 2),
+        "ema50":          round(float(ema50.iloc[-1]), 2),
+        "rsi":            round(p_rsi, 2),
+        "macd_histogram": round(p_mh, 4),
+        "supertrend":     "Bullish" if p_st == 1 else ("Bearish" if p_st == -1 else "Neutral"),
+        "bb_upper":       round(p_bbu, 2),
+        "bb_lower":       round(p_bbl, 2),
+        "atr":            round(p_atr, 2),
+        "volume":         int(p_vol),
+        "avg_volume":     int(p_avgv),
+        "volume_surge":   vol_surge,
+        "classic_signal": c_signal,
+        "classic_conf":   c_conf,
+        "entry":          entry,
+        "classic_target": t1,
+        "classic_sl":     sl,
     }
 
+    # ── Try Gemini AI analysis ────────────────────────────────
+    ai_result = None
+    if use_ai and GROQ_KEY:
+        try:
+            ai_result = _gemini_analyze(indicator_snapshot)
+        except Exception as e:
+            print(f"[Gemini] skipped: {e}")
 
-# ---------------- API ROUTE ---------------- #
+    # ── Merge AI result with classic ─────────────────────────
+    if ai_result and "signal" in ai_result:
+        signal     = ai_result.get("signal", c_signal)
+        confidence = int(ai_result.get("confidence", c_conf))
+        ai_entry   = float(ai_result.get("entry",     entry))
+        ai_target  = float(ai_result.get("target",    t1))
+        ai_sl      = float(ai_result.get("stop_loss", sl))
+        ai_rr      = float(ai_result.get("risk_reward", rr))
+        trend      = ai_result.get("trend", "Sideways")
+        reasons    = ai_result.get("reason", reasons_classic[:3])
+        source     = "Gemini AI + Indicators"
+        # Format reasons nicely
+        reasons = [f"🤖 {r}" if not r.startswith(("🟢","🔴","⚡","🤖")) else r for r in reasons]
+    else:
+        signal     = c_signal
+        confidence = c_conf
+        ai_entry   = entry
+        ai_target  = t1
+        ai_sl      = sl
+        ai_rr      = rr
+        trend      = ("Bullish" if buy_s > sell_s else ("Bearish" if sell_s > buy_s else "Sideways"))
+        reasons    = reasons_classic[:5]
+        source     = "Technical Indicators"
 
+    return {
+        "symbol":        symbol.upper(),
+        "ticker":        ticker,
+        "interval":      interval,
+        "signal":        signal,
+        "confidence":    confidence,
+        "trend":         trend,
+        "source":        source,
+        "current_price": round(p, 2),
+        "entry":         round(ai_entry, 2),
+        "stop_loss":     round(ai_sl, 2),
+        "target1":       round(ai_target, 2),
+        "target2":       round(t2, 2),
+        "risk_reward":   ai_rr,
+        "indicators": {
+            "rsi":        round(p_rsi, 2),
+            "vwap":       round(p_vwap, 2),
+            "ema9":       round(p_e9, 2),
+            "ema21":      round(p_e21, 2),
+            "macd_hist":  round(p_mh, 4),
+            "supertrend": p_st,
+            "bb_upper":   round(p_bbu, 2),
+            "bb_lower":   round(p_bbl, 2),
+            "vol_surge":  vol_surge,
+            "avg_volume": int(p_avgv),
+            "cur_volume": int(p_vol),
+            "atr":        round(p_atr, 2),
+        },
+        "day_stats": {
+            "open":       round(open_p, 2),
+            "high":       round(day_high, 2),
+            "low":        round(day_low, 2),
+            "change":     round(p - open_p, 2),
+            "change_pct": round((p - open_p) / open_p * 100, 2) if open_p > 0 else 0,
+        },
+        "reasons":      reasons,
+        "market_open":  _is_market_open(),
+        "timestamp":    datetime.now(IST).isoformat(),
+    }
+
+# ── API routes ────────────────────────────────────────────────
 @router.get("/intraday/{symbol}")
-async def get_intraday_signal(symbol: str, interval: str = "5m"):
-
+async def get_intraday(symbol: str, interval: str = "5m", ai: bool = True):
+    if interval not in ["1m","2m","5m","15m","30m","60m"]:
+        raise HTTPException(400, "interval must be: 1m, 2m, 5m, 15m, 30m, 60m")
     try:
-
-        loop = asyncio.get_event_loop()
-
-        result = await loop.run_in_executor(
-            None,
-            _analyze_intraday,
-            symbol,
-            interval
-        )
-
+        loop   = asyncio.get_event_loop()
+        result = await loop.run_in_executor(None, _analyze, symbol, interval, ai)
         return result
-
     except ValueError as e:
-
         raise HTTPException(404, str(e))
-
     except Exception as e:
-
         raise HTTPException(500, str(e))
 
-@router.get("/intraday/{symbol}/options")
-async def get_intraday_options(symbol: str):
-    try:
-        loop = asyncio.get_event_loop()
-        result = await loop.run_in_executor(None, _analyze_intraday, symbol, "5m")
-        
-        signal = result["signal"]
-        spot = result["current_price"]
-        
-        step = 50 if "NIFTY" in symbol.upper() and "BANK" not in symbol.upper() else 100 if "BANKNIFTY" in symbol.upper() else max(1, round(spot * 0.01))
-        
-        atm = round(spot / step) * step
-        ce_strike = atm + step
-        pe_strike = atm - step
-        
-        direction = signal
-        if signal == "BUY":
-            action = "BUY CE"
-            rec = "CE"
-            premium_entry = round(spot * 0.005, 2)
-        elif signal == "SELL":
-            action = "BUY PE"
-            rec = "PE"
-            premium_entry = round(spot * 0.005, 2)
-        else:
-            action = "WAIT"
-            rec = "WAIT"
-            premium_entry = 0
 
-        target = round(premium_entry * 1.5, 2)
-        sl = round(premium_entry * 0.5, 2)
-        
+@router.post("/intraday/batch")
+async def batch_intraday(payload: dict):
+    symbols  = payload.get("symbols", [])[:10]
+    interval = payload.get("interval", "5m")
+    ai       = payload.get("ai", False)   # AI off for batch (speed)
+    loop     = asyncio.get_event_loop()
+    results  = await asyncio.gather(
+        *[loop.run_in_executor(None, _analyze, s, interval, ai) for s in symbols],
+        return_exceptions=True
+    )
+    return {"signals": [
+        {"symbol": s.upper(), "error": str(r)} if isinstance(r, Exception) else r
+        for s, r in zip(symbols, results)
+    ]}
+
+
+@router.get("/intraday/{symbol}/options")
+async def get_options(symbol: str):
+    try:
+        loop   = asyncio.get_event_loop()
+        result = await loop.run_in_executor(None, _analyze, symbol, "15m", True)
+        direction = result["signal"]
+        spot      = result["current_price"]
+        interval  = 100 if any(x in symbol.upper() for x in ["NIFTY","SENSEX"]) else 50
+        atm       = round(spot / interval) * interval
+        ce_strike = atm if direction == "BUY"  else atm + interval
+        pe_strike = atm if direction == "SELL" else atm - interval
+        premium   = round(spot * 0.008, 0)
         return {
-            "direction": direction,
-            "action": action,
-            "spot_price": spot,
-            "strikes": {"ce_strike": ce_strike, "pe_strike": pe_strike, "atm": atm},
-            "recommended": rec,
-            "premium": {"approx_entry": premium_entry, "target": target, "stop_loss": sl},
-            "expiry": "Current Week",
-            "lot_size": 50 if "NIFTY" in symbol.upper() else 15 if "BANKNIFTY" in symbol.upper() else 500,
-            "disclaimer": "F&O trading is highly risky. This is AI generated estimation and not financial advice."
+            "symbol":      symbol.upper(),
+            "spot":        round(spot, 2),
+            "direction":   direction,
+            "confidence":  result["confidence"],
+            "action":      f"BUY CE" if direction == "BUY" else ("BUY PE" if direction == "SELL" else "WAIT"),
+            "ce_strike":   ce_strike,
+            "pe_strike":   pe_strike,
+            "atm":         atm,
+            "premium_est": premium,
+            "target_prem": round(premium * 1.5, 0),
+            "sl_prem":     round(premium * 0.4, 0),
+            "reasons":     result["reasons"][:3],
+            "timestamp":   datetime.now(IST).isoformat(),
         }
+    except ValueError as e:
+        raise HTTPException(404, str(e))
     except Exception as e:
         raise HTTPException(500, str(e))

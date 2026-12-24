@@ -28,7 +28,7 @@ async def analyze_chart_image(image_bytes: bytes, mime_type: str = "image/jpeg")
         
     try:
         # We use the fast flash model which has excellent vision capabilities
-        model = genai.GenerativeModel('gemini-1.5-flash')
+        model = genai.GenerativeModel('gemini-2.0-flash')
         
         # Prepare the binary image blob for Gemini
         image_part = {

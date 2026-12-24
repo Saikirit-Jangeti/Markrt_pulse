@@ -35,7 +35,14 @@ export default function Register() {
       login(loginRes.data.access_token, loginRes.data.user);
       navigate('/');
     } catch (err) {
-      setError(err.response?.data?.detail || 'Registration failed. Try a different username.');
+      const detail = err.response?.data?.detail;
+      if (typeof detail === 'string') {
+        setError(detail);
+      } else if (!err.response) {
+        setError('Cannot reach the MarketPulse API. Check that the backend is running and connected to MongoDB.');
+      } else {
+        setError('Unable to register. Please check the form and try again.');
+      }
     } finally {
       setLoading(false);
     }

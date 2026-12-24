@@ -1,166 +1,172 @@
-# chart_ai.py — uses new google-genai SDK (not the old google-generativeai)
-# Run this first:  pip install -q -U google-genai
+# chart_ai.py — Groq powered (Free, Fast)
+# pip install groq
 
-import os
-import json
-import re
+import os, json, re, base64
 from fastapi import APIRouter, UploadFile, File, HTTPException
 from datetime import datetime
 
-router = APIRouter()
+router     = APIRouter()
+GROQ_KEY   = os.getenv("GROQ_API_KEY", "")
 
-_GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
+ANALYSIS_PROMPT = """You are an expert technical analyst and professional stock market chart pattern recognition system.
+Analyze the uploaded stock chart image and identify all visible technical patterns, indicators, and trading opportunities.
 
-ANALYSIS_PROMPT = """
-You are a professional Indian stock market technical analyst with 20 years of experience in NSE/BSE markets.
+Perform the following analysis:
+1. Chart Pattern Detection: Ascending Triangle, Descending Triangle, Symmetrical Triangle, Bull Flag, Bear Flag, Pennant, Rising Wedge, Falling Wedge, Double Top, Double Bottom, Triple Top, Triple Bottom, Head and Shoulders, Inverse Head and Shoulders, Cup and Handle, Rectangle Pattern, Channel Pattern, Broadening Formation
+2. Candlestick Pattern Detection: Doji, Hammer, Inverted Hammer, Shooting Star, Hanging Man, Bullish Engulfing, Bearish Engulfing, Morning Star, Evening Star, Three White Soldiers, Three Black Crows, Harami, Marubozu, Spinning Top
+3. Trend Analysis: Strong Uptrend / Weak Uptrend / Sideways / Weak Downtrend / Strong Downtrend, Trend Strength Score (0-100)
+4. Support & Resistance Analysis: Major support levels (exact prices), resistance levels, breakout zones, breakdown zones
+5. Volume Analysis: confirmation, divergence, unusual spikes, accumulation, distribution
+6. Indicator Analysis: RSI, MACD, Moving Averages, Bollinger Bands, VWAP, ATR, ADX
+7. Smart Money Analysis: Liquidity Zones, Order Blocks, Break of Structure (BOS), Change of Character (CHOCH), Fair Value Gaps (FVG), Demand Zones, Supply Zones
+8. Pattern Confidence: For every pattern: confidence %, signal, entry, stopLoss, target1, target2, riskReward
+9. Trading Recommendation: Strong Buy / Buy / Hold / Sell / Strong Sell
+10. AI Summary: Market Sentiment Score (0-100), probability up/down, key risks, key opportunities
 
-Analyze this stock chart image with extreme precision. Look for:
-1. Candlestick patterns (Doji, Hammer, Engulfing, Shooting Star, Morning Star, Evening Star, etc.)
-2. Chart patterns (Head & Shoulders, Double Top/Bottom, Triangle, Flag, Pennant, Cup & Handle)
-3. Support and resistance levels (identify the most critical ones)
-4. Trend direction (uptrend, downtrend, sideways)
-5. Volume analysis if visible
-6. Moving average positions if visible
-7. Any visible indicators (RSI, MACD, Bollinger Bands)
+STRICT RULES:
+- Only report patterns clearly visible in the chart
+- Do not hallucinate patterns
+- Be precise with price levels if visible
+- Provide realistic risk/reward ratios
 
-Based on your analysis, provide a TRADING SIGNAL with PRECISE entry and exit prices.
-
-You MUST respond with ONLY a valid JSON object in exactly this format (no markdown, no explanation outside JSON):
-
+Return ONLY valid JSON (no markdown, no text outside JSON):
 {
-  "signal": "BUY" or "SELL" or "NEUTRAL",
-  "confidence": <number 0-100>,
-  "pattern_detected": "<main chart pattern name>",
-  "trend": "UPTREND" or "DOWNTREND" or "SIDEWAYS",
-  "timeframe": "<estimated timeframe visible in chart>",
-  "entry": {
-    "price": <number or null if cannot determine>,
-    "type": "MARKET" or "LIMIT",
-    "description": "<why this entry>"
-  },
-  "targets": [
-    { "level": 1, "price": <number>, "description": "<reason>" },
-    { "level": 2, "price": <number>, "description": "<reason>" }
+  "trend": "Strong Uptrend/Weak Uptrend/Sideways/Weak Downtrend/Strong Downtrend",
+  "trendStrength": 0,
+  "patterns": [
+    {
+      "name": "pattern name",
+      "confidence": 0,
+      "signal": "Bullish/Bearish/Neutral",
+      "entry": "price or description",
+      "stopLoss": "price or description",
+      "target1": "price or description",
+      "target2": "price or description",
+      "riskReward": "1:2"
+    }
   ],
-  "stop_loss": {
-    "price": <number or null>,
-    "description": "<why this stop>"
-  },
-  "risk_reward": "<e.g. 1:2.5>",
-  "support_levels": [<price1>, <price2>],
-  "resistance_levels": [<price1>, <price2>],
-  "key_observations": [
-    "<observation 1>",
-    "<observation 2>",
-    "<observation 3>",
-    "<observation 4>",
-    "<observation 5>"
+  "candlestickPatterns": [
+    {
+      "name": "pattern name",
+      "signal": "Bullish/Bearish/Neutral",
+      "confidence": 0,
+      "description": "brief description"
+    }
   ],
-  "candlestick_patterns": ["<pattern1>", "<pattern2>"],
-  "analysis": "<3-4 sentence comprehensive analysis>",
-  "intraday_suitable": true or false,
-  "swing_suitable": true or false
-}
-"""
+  "supportLevels": [],
+  "resistanceLevels": [],
+  "breakoutZones": [],
+  "breakdownZones": [],
+  "volumeAnalysis": {
+    "trend": "Increasing/Decreasing/Neutral",
+    "confirmation": true,
+    "divergence": false,
+    "unusualSpikes": false,
+    "signal": "Accumulation/Distribution/Neutral",
+    "description": ""
+  },
+  "indicators": {
+    "rsi": {"value": null, "signal": "Oversold/Neutral/Overbought", "description": ""},
+    "macd": {"signal": "Bullish/Bearish/Neutral", "histogram": "Positive/Negative", "description": ""},
+    "movingAverages": {"signal": "Above/Below", "description": ""},
+    "bollingerBands": {"position": "Upper/Middle/Lower", "squeeze": false, "description": ""},
+    "vwap": {"priceRelation": "Above/Below", "description": ""},
+    "adx": {"value": null, "trend": "Strong/Weak", "description": ""}
+  },
+  "smartMoneyConcepts": {
+    "orderBlocks": [],
+    "fairValueGaps": [],
+    "liquidityZones": [],
+    "breakOfStructure": false,
+    "changeOfCharacter": false,
+    "demandZones": [],
+    "supplyZones": []
+  },
+  "recommendation": "Strong Buy/Buy/Hold/Sell/Strong Sell",
+  "marketSentiment": 0,
+  "probabilityUp": 0,
+  "probabilityDown": 0,
+  "keyRisks": [],
+  "keyOpportunities": [],
+  "summary": "3-4 sentence professional summary"
+}"""
 
 
-def _parse_gemini_response(text: str) -> dict:
-    text = re.sub(r"```(?:json)?", "", text).strip().strip("`").strip()
-    start = text.find("{")
-    end   = text.rfind("}") + 1
-    if start == -1 or end == 0:
-        raise ValueError("No JSON found in response")
-    return json.loads(text[start:end])
+def _parse(text: str) -> dict:
+    text = re.sub(r"```(?:json)?", "", text).strip().strip("`")
+    s = text.find("{"); e = text.rfind("}") + 1
+    if s == -1:
+        raise ValueError("No JSON found")
+    return json.loads(text[s:e])
+
+
+def _call_groq_vision(image_bytes: bytes, mime: str) -> str:
+    """Use Groq's vision model (meta-llama/llama-4-scout-17b-16e-instruct supports vision)"""
+    import requests
+    b64 = base64.b64encode(image_bytes).decode("utf-8")
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {GROQ_KEY}",
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "model": "meta-llama/llama-4-scout-17b-16e-instruct",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{mime};base64,{b64}"
+                        }
+                    },
+                    {
+                        "type": "text",
+                        "text": ANALYSIS_PROMPT
+                    }
+                ]
+            }
+        ],
+        "max_tokens": 4000,
+        "temperature": 0.1,
+    }
+    r = requests.post(url, headers=headers, json=payload, timeout=60)
+    if r.status_code != 200:
+        raise HTTPException(500, f"Groq API error: {r.status_code} — {r.text[:300]}")
+    data = r.json()
+    return data["choices"][0]["message"]["content"].strip()
 
 
 @router.post("/analyze-chart")
 async def analyze_chart(file: UploadFile = File(...)):
-    if not _GEMINI_KEY:
-        raise HTTPException(500, "GEMINI_API_KEY not configured in .env")
-
+    if not GROQ_KEY:
+        raise HTTPException(500, "GROQ_API_KEY not set in backend/.env")
     if not file.content_type.startswith("image/"):
-        raise HTTPException(400, "Only image files are accepted")
+        raise HTTPException(400, "Images only (PNG/JPG/WebP)")
 
-    image_data = await file.read()
-    if len(image_data) > 10 * 1024 * 1024:
-        raise HTTPException(400, "Image too large. Max 10MB.")
+    data = await file.read()
+    mime = file.content_type or "image/jpeg"
 
-    mime_type = file.content_type or "image/jpeg"
-
-    raw_text = None
-
-    # ── Try new google-genai SDK first ────────────────────────────
     try:
-        from google import genai
-        from google.genai import types
-
-        client = genai.Client(api_key=_GEMINI_KEY)
-        response = client.models.generate_content(
-            model="gemini-2.0-flash",
-            contents=[
-                types.Part.from_bytes(data=image_data, mime_type=mime_type),
-                ANALYSIS_PROMPT,
-            ],
-        )
-        raw_text = response.text.strip()
-
-    except ImportError:
-        # ── Fallback: old google-generativeai SDK ─────────────────
-        try:
-            import google.generativeai as genai_old
-            genai_old.configure(api_key=_GEMINI_KEY)
-
-            # updated model list; older 1.5/2.0 flash variants may be removed from
-            # the API and will throw 404. 2.1 is the recommended default for both text
-            # and vision tasks.
-            model_names = [
-                "gemini-2.0-flash",
-                "gemini-2.0-flash-exp",
-                "gemini-1.5-flash-latest",
-                "gemini-1.5-pro-latest",
-                "gemini-pro-vision",
-            ]
-            last_error = None
-
-            for model_name in model_names:
-                try:
-                    model      = genai_old.GenerativeModel(model_name)
-                    image_part = {"mime_type": mime_type, "data": image_data}
-                    response   = model.generate_content([ANALYSIS_PROMPT, image_part])
-                    raw_text   = response.text.strip()
-                    break
-                except Exception as e:
-                    last_error = e
-                    continue
-
-            if raw_text is None:
-                raise HTTPException(500, f"All Gemini models failed. Last error: {last_error}")
-
-        except ImportError:
-            raise HTTPException(500, "Install google-genai: pip install google-genai")
-
+        raw = _call_groq_vision(data, mime)
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(500, f"Gemini API error: {str(e)}")
+        raise HTTPException(500, f"Groq API error: {str(e)}")
 
-    # ── Parse response ────────────────────────────────────────────
+    if not raw:
+        raise HTTPException(500, "Groq returned empty response")
+
     try:
-        result = _parse_gemini_response(raw_text)
-    except json.JSONDecodeError:
+        result = _parse(raw)
+    except Exception:
         return {
-            "signal":           "NEUTRAL",
-            "confidence":       0,
-            "analysis":         raw_text,
-            "key_observations": [raw_text[:200]],
-            "entry":            {"price": None, "type": "N/A", "description": "Could not parse"},
-            "targets":          [],
-            "stop_loss":        {"price": None, "description": "N/A"},
-            "analyzed_at":      datetime.utcnow().isoformat(),
+            "trend": "Unknown", "trendStrength": 0,
+            "patterns": [], "recommendation": "Hold",
+            "marketSentiment": 50, "summary": raw[:500],
+            "analyzed_at": datetime.utcnow().isoformat()
         }
-
-    if result.get("signal") not in ["BUY", "SELL", "NEUTRAL"]:
-        result["signal"] = "NEUTRAL"
-    if isinstance(result.get("confidence"), (int, float)):
-        result["confidence"] = max(0, min(100, int(result["confidence"])))
 
     result["analyzed_at"] = datetime.utcnow().isoformat()
     return result

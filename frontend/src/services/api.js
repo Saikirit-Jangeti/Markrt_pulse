@@ -41,7 +41,8 @@ export const stockAPI = {
   refresh:       (symbol)         => api.post(`/refresh/${symbol}`),
   getLivePrices: (symbols)        => api.post('/stocks/live', { symbols }),
   analyzeChart:  (formData)       => api.post('/analyze-chart', formData, {
-    headers: { 'Content-Type': 'multipart/form-data' }
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 90000,
   }),
 };
 

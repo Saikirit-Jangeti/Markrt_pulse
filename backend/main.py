@@ -30,26 +30,25 @@ from ml_engine import router as ml_router
 # ─────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    print("\n🚀 Starting MarketPulse API...\n")
+    print("\nStarting MarketPulse API...\n")
 
     try:
         await connect_db()
-        print("✅ Database connected")
+        print("Database connected")
 
         # Run scheduler safely
         asyncio.create_task(start_scheduler())
-        print("⏰ Scheduler started")
+        print("Scheduler started")
 
     except Exception as e:
-        print("❌ Startup failed:", e)
-        raise e
+        print("Database unavailable - continuing with public API routes:", e)
 
     yield
 
-    print("\n🛑 Shutting down...")
+    print("\nShutting down...")
 
     await close_db()
-    print("❌ Database disconnected")
+    print("Database disconnected")
 
 
 # ─────────────────────────────────────────────
