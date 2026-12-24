@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { portfolioAPI } from '../services/api';
+import { portfolioAPI, autoTraderAPI, paperAPI } from '../services/api';
 import { SignalBadge } from '../components/SignalBadge';
 import { TrendingUp, TrendingDown, Trash2, RefreshCw, Briefcase, Plus, PieChart as PieChartIcon, ArrowRight } from 'lucide-react';
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip as RechartsTooltip, Legend } from 'recharts';
@@ -24,14 +24,22 @@ const PIE_COLORS = ['#00d09c', '#3b82f6', '#8b5cf6', '#f59e0b', '#ec4899', '#06b
 export default function Portfolio() {
   const navigate = useNavigate();
   const [data, setData] = useState(null);
+  const [livePositions, setLivePositions] = useState([]);
+  const [paperPositions, setPaperPositions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [removing, setRemoving] = useState('');
 
   const load = async () => {
     setLoading(true);
     try {
-      const res = await portfolioAPI.get();
-      setData(res.data);
+      const results = await Promise.allSettled([
+        portfolioAPI.get(),
+        autoTraderAPI.positions(),
+        paperAPI.positions(),
+      ]);
+      if (results[0].status === 'fulfilled') setData(results[0].value.data);
+      if (results[1].status === 'fulfilled') setLivePositions(results[1].value.data?.positions || []);
+      if (results[2].status === 'fulfilled') setPaperPositions(results[2].value.data?.positions || []);
     } catch (err) {
       console.error(err);
     } finally {
@@ -264,6 +272,61 @@ export default function Portfolio() {
             </div>
           </div>
         </>
+      )}
+
+      {/* Open Live & Paper Intraday/Delivery Positions with Protective SL & Target */}
+      {(livePositions.length > 0 || paperPositions.length > 0) && (
+        <div className="bg-surface border border-border rounded-2xl overflow-hidden shadow-sm">
+          <div className="p-6 border-b border-border bg-bg/50 flex items-center justify-between">
+            <h2 className="text-xl font-bold">Open Autonomous &amp; Intraday Positions</h2>
+            <span className="text-xs font-semibold text-text-secondary">
+              Live: {livePositions.length} | Paper: {paperPositions.length}
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-left whitespace-nowrap">
+              <thead className="bg-bg/30 text-text-secondary text-xs uppercase font-bold tracking-wider">
+                <tr>
+                  <th className="px-6 py-3">Symbol / Mode</th>
+                  <th className="px-4 py-3 text-right">Qty</th>
+                  <th className="px-4 py-3 text-right">Avg Entry</th>
+                  <th className="px-4 py-3 text-right">LTP</th>
+                  <th className="px-4 py-3 text-right">Stop-Loss</th>
+                  <th className="px-4 py-3 text-right">Target</th>
+                  <th className="px-4 py-3 text-right">Unrealised P&amp;L</th>
+                  <th className="px-6 py-3 text-center">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/50 text-xs">
+                {[
+                  ...livePositions.map((p) => ({ ...p, _mode: 'LIVE' })),
+                  ...paperPositions.map((p) => ({ ...p, _mode: 'PAPER' })),
+                ].map((pos, idx) => {
+                  const upnl = Number(pos.unrealized_pnl || 0);
+                  return (
+                    <tr key={pos.trade_id || pos.id || idx} className="hover:bg-card-hover/50">
+                      <td className="px-6 py-3 font-bold">
+                        <span className="text-white">{pos.symbol}</span>{' '}
+                        <span className={`ml-1 px-1.5 py-0.5 rounded text-[10px] ${pos._mode === 'LIVE' ? 'bg-buy-dim text-buy' : 'bg-primary-dim text-primary'}`}>
+                          {pos._mode}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono">{pos.remaining_quantity ?? pos.quantity}</td>
+                      <td className="px-4 py-3 text-right font-mono">₹{Number(pos.entry_price || 0).toFixed(2)}</td>
+                      <td className="px-4 py-3 text-right font-mono">₹{Number(pos.current_price || pos.entry_price || 0).toFixed(2)}</td>
+                      <td className="px-4 py-3 text-right font-mono text-sell">₹{Number(pos.stop_loss || 0).toFixed(2)}</td>
+                      <td className="px-4 py-3 text-right font-mono text-buy">₹{Number(pos.target || 0).toFixed(2)}</td>
+                      <td className={`px-4 py-3 text-right font-mono font-bold ${upnl >= 0 ? 'text-buy' : 'text-sell'}`}>
+                        {upnl >= 0 ? '+' : ''}₹{upnl.toFixed(2)}
+                      </td>
+                      <td className="px-6 py-3 text-center text-gray-300">{pos.status || 'OPEN'}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
       )}
     </motion.div>
   );

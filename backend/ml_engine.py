@@ -4,9 +4,19 @@ import os, json, asyncio, warnings
 import numpy as np
 import pandas as pd
 import requests
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends, Query
 from datetime import datetime, timedelta
 import pytz
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import log_loss, brier_score_loss
+
+from database import get_db
+from auth import get_current_user
+from market_data import fetch_candles, fetch_live_quote_with_depth
+from indicators import analyze_multi_timeframe, compute_all_indicators
+from patterns import analyze_patterns_on_df
+from regime import classify_market_regime
+from risk_manager import estimate_transaction_costs
 
 warnings.filterwarnings("ignore")
 
@@ -199,6 +209,214 @@ def _compute_features(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def load_ensemble_config() -> dict:
+    path = os.path.join(MODELS_DIR, "ensemble_config.json")
+    if os.path.exists(path):
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {
+        "w_xgb": 0.5,
+        "w_lstm": 0.5,
+        "calibrated": False,
+        "calib_a": 1.0,
+        "calib_b": 0.0,
+        "source": "default_uncalibrated",
+    }
+
+
+def calibrate_probability(raw_prob: float, calib_a: float = 1.0, calib_b: float = 0.0) -> float:
+    p = float(np.clip(raw_prob, 1e-6, 1.0 - 1e-6))
+    logit = np.log(p / (1.0 - p))
+    z = float(calib_a) * logit + float(calib_b)
+    return float(1.0 / (1.0 + np.exp(-np.clip(z, -20.0, 20.0))))
+
+
+def optimize_ensemble_and_fit_calibration(
+    xgb_val_probs: np.ndarray,
+    lstm_val_probs: np.ndarray,
+    y_val: np.ndarray,
+    xgb_test_probs: np.ndarray = None,
+    lstm_test_probs: np.ndarray = None,
+    y_test: np.ndarray = None,
+) -> dict:
+    """
+    Finds optimal out-of-sample weights on chronological validation data minimizing log-loss,
+    then fits Platt logistic calibration on validation probabilities.
+    """
+    best_w = 0.5
+    best_loss = float("inf")
+    for w in np.linspace(0.0, 1.0, 21):
+        blend = np.clip(w * xgb_val_probs + (1.0 - w) * lstm_val_probs, 1e-6, 1.0 - 1e-6)
+        ll = float(log_loss(y_val, blend, labels=[0, 1]))
+        if ll < best_loss:
+            best_loss = ll
+            best_w = float(round(w, 2))
+
+    val_blend = np.clip(best_w * xgb_val_probs + (1.0 - best_w) * lstm_val_probs, 1e-6, 1.0 - 1e-6)
+    val_logits = np.log(val_blend / (1.0 - val_blend)).reshape(-1, 1)
+
+    calib_a, calib_b = 1.0, 0.0
+    if len(np.unique(y_val)) == 2:
+        lr = LogisticRegression(C=1.0, max_iter=500)
+        lr.fit(val_logits, y_val)
+        calib_a = float(round(float(lr.coef_[0][0]), 6))
+        calib_b = float(round(float(lr.intercept_[0]), 6))
+
+    out = {
+        "w_xgb": best_w,
+        "w_lstm": round(1.0 - best_w, 2),
+        "calibrated": True,
+        "calib_a": calib_a,
+        "calib_b": calib_b,
+        "val_log_loss": round(best_loss, 4),
+        "calibrated_on": datetime.utcnow().isoformat(),
+    }
+    if xgb_test_probs is not None and lstm_test_probs is not None and y_test is not None and len(y_test) > 0:
+        te_blend = np.clip(best_w * xgb_test_probs + (1.0 - best_w) * lstm_test_probs, 1e-6, 1.0 - 1e-6)
+        te_cal = np.array([calibrate_probability(p, calib_a, calib_b) for p in te_blend])
+        out["oos_brier"] = round(float(brier_score_loss(y_test, te_cal)), 4)
+        out["oos_accuracy"] = round(float(np.mean((te_cal >= 0.5) == y_test)) * 100.0, 2)
+    return out
+
+
+# ── Ensemble Decision Synthesizer (5-State Output) ───────────
+def synthesize_ai_decision(
+    symbol: str,
+    model_prob_up: float,
+    ind: dict,
+    pattern_summary: dict,
+    mtf_summary: dict,
+    regime_summary: dict,
+    quote: dict = None,
+    exposure_blocked: bool = False,
+    calibrated: bool = False,
+) -> dict:
+    """
+    Combines model probabilities, pattern confirmation, higher-timeframe trend,
+    volume, regime, spread/liquidity, transaction costs, R:R, and portfolio exposure
+    into: STRONG BUY CANDIDATE | BUY CANDIDATE | SELL CANDIDATE | HOLD | NO TRADE.
+    Never grants AI permission to bypass the independent risk engine.
+    """
+    price = float((quote or {}).get("last_price") or ind.get("price") or 0)
+    vol = int((quote or {}).get("volume") or ind.get("volume") or 0)
+    spread = (quote or {}).get("bid_ask_spread_pct")
+    atr_val = max(float(ind.get("atr") or price * 0.01), price * 0.004)
+    vol_ratio = float(ind.get("volume_ratio") or 1.0)
+    htf = mtf_summary.get("higher_timeframe_trend", "NEUTRAL")
+    conflicts = mtf_summary.get("conflicts", [])
+
+    no_trade_reasons = []
+    if exposure_blocked:
+        no_trade_reasons.append("Portfolio exposure or risk cap reached")
+    if spread is not None and spread > 0.5:
+        no_trade_reasons.append(f"Bid-ask spread too wide ({spread}% > 0.5%)")
+    if vol < 5000:
+        no_trade_reasons.append(f"Insufficient liquidity (volume {vol})")
+
+    confirmed_pats = [
+        p for p in (pattern_summary.get("chart_patterns", []) + pattern_summary.get("candlestick_patterns", []))
+        if p.get("confirmation_status") == "CONFIRMED"
+    ]
+    bull_pats = sum(1 for p in confirmed_pats if p.get("direction") == "BULLISH")
+    bear_pats = sum(1 for p in confirmed_pats if p.get("direction") == "BEARISH")
+
+    bull_score = 0
+    bear_score = 0
+    if model_prob_up >= 0.62:
+        bull_score += 2
+    elif model_prob_up >= 0.54:
+        bull_score += 1
+    elif model_prob_up <= 0.38:
+        bear_score += 2
+    elif model_prob_up <= 0.46:
+        bear_score += 1
+
+    if htf == "BULLISH":
+        bull_score += 2
+    elif htf == "BEARISH":
+        bear_score += 2
+
+    if bull_pats > bear_pats:
+        bull_score += 1
+    elif bear_pats > bull_pats:
+        bear_score += 1
+
+    if vol_ratio >= 1.3 and ind.get("supertrend") == 1:
+        bull_score += 1
+    elif vol_ratio >= 1.3 and ind.get("supertrend") == -1:
+        bear_score += 1
+
+    if bull_score >= bear_score and bull_score >= 2:
+        direction = "BUY"
+        sl = round(price - atr_val * 1.5, 2)
+        target = round(price + atr_val * 3.0, 2)
+    elif bear_score > bull_score and bear_score >= 2:
+        direction = "SELL"
+        sl = round(price + atr_val * 1.5, 2)
+        target = round(price - atr_val * 3.0, 2)
+    else:
+        direction = "NEUTRAL"
+        sl = round(price - atr_val * 1.5, 2)
+        target = round(price + atr_val * 2.0, 2)
+
+    risk = abs(price - sl)
+    reward = abs(target - price)
+    rr = round(reward / risk, 2) if risk > 0 else 0.0
+    costs = estimate_transaction_costs(price, max(1, int(10000 // max(price, 1.0))), product="MIS")
+
+    if rr < 1.5 and direction != "NEUTRAL":
+        no_trade_reasons.append(f"R:R 1:{rr} below 1:1.5")
+    if mtf_summary.get("conflict_detected") and abs(bull_score - bear_score) < 2:
+        no_trade_reasons.append("Conflicting timeframes without clear directional edge")
+
+    if no_trade_reasons:
+        decision = "NO TRADE"
+    elif direction == "BUY":
+        if bull_score >= 5 and mtf_summary.get("aligned") and bull_pats >= 1 and model_prob_up >= 0.60:
+            decision = "STRONG BUY CANDIDATE"
+        else:
+            decision = "BUY CANDIDATE"
+    elif direction == "SELL":
+        decision = "SELL CANDIDATE"
+    else:
+        decision = "HOLD"
+
+    cal_conf = round(min(88.0, 45.0 + abs(model_prob_up - 0.5) * 80.0 + abs(bull_score - bear_score) * 4.0), 1)
+    if decision in ("HOLD", "NO TRADE"):
+        cal_conf = round(min(cal_conf, 55.0), 1)
+
+    return {
+        "symbol": symbol.upper(),
+        "decision": decision,
+        "direction": direction,
+        "calibrated_confidence": cal_conf,
+        "is_calibrated": calibrated,
+        "uncertainty_note": "Calibrated confidence estimate only — not a guaranteed probability of profit.",
+        "model_prob_up": round(model_prob_up * 100.0, 2),
+        "regime": regime_summary.get("primary_regime"),
+        "suitable_strategies": regime_summary.get("suitable_strategies", []),
+        "htf_trend": htf,
+        "mtf_aligned": mtf_summary.get("aligned", False),
+        "mtf_conflicts": conflicts,
+        "confirmed_patterns": [p["pattern_type"] for p in confirmed_pats],
+        "entry": round(price, 2),
+        "stop_loss": sl,
+        "target": target,
+        "risk_reward": rr,
+        "estimated_cost_inr": costs["total_cost"],
+        "reasons": no_trade_reasons if no_trade_reasons else [
+            f"Model P(UP): {model_prob_up*100:.1f}%",
+            f"Regime: {regime_summary.get('primary_regime')}",
+            f"HTF Trend: {htf}",
+        ],
+        "requires_risk_manager_approval": True,
+        "predicted_at": datetime.utcnow().isoformat(),
+    }
+
+
 # ── Core prediction ───────────────────────────────────────────
 def _predict_sync(symbol: str) -> dict:
     if not _load_models():
@@ -245,8 +463,12 @@ def _predict_sync(symbol: str) -> dict:
         except Exception as e:
             print(f"[ML] LSTM error: {e}")
 
-    # Ensemble
-    prob = (0.45 * xgb_prob + 0.55 * lstm_prob) if lstm_prob is not None else xgb_prob
+    # Ensemble using validated out-of-sample config when available
+    ens_cfg = load_ensemble_config()
+    w_xgb = float(ens_cfg.get("w_xgb", 0.5))
+    w_lstm = float(ens_cfg.get("w_lstm", 0.5))
+    raw_prob = (w_xgb * xgb_prob + w_lstm * lstm_prob) if lstm_prob is not None else xgb_prob
+    prob = calibrate_probability(raw_prob, ens_cfg.get("calib_a", 1.0), ens_cfg.get("calib_b", 0.0)) if ens_cfg.get("calibrated") else raw_prob
 
     prob_up    = round(prob * 100, 2)
     prob_down  = round(100 - prob_up, 2)
@@ -318,7 +540,7 @@ def _predict_sync(symbol: str) -> dict:
 
 # ── API routes ────────────────────────────────────────────────
 @router.get("/ml/predict/{symbol}")
-async def ml_predict(symbol: str):
+async def ml_predict(symbol: str, current_user: dict = Depends(get_current_user)):
     try:
         loop   = asyncio.get_event_loop()
         result = await loop.run_in_executor(None, _predict_sync, symbol)
@@ -330,7 +552,7 @@ async def ml_predict(symbol: str):
 
 
 @router.post("/ml/predict/batch")
-async def ml_predict_batch(payload: dict):
+async def ml_predict_batch(payload: dict, current_user: dict = Depends(get_current_user)):
     symbols = payload.get("symbols", [])
     if not symbols:
         raise HTTPException(400, "Provide at least one symbol")
@@ -363,6 +585,63 @@ async def ml_status():
         "xgb_loaded":     _xgb_model is not None,
         "lstm_loaded":    _lstm_model is not None,
         "feature_count":  len(_feature_cols) if _feature_cols else 0,
+        "ensemble":       load_ensemble_config(),
         "message":        "Models ready ✅" if loaded else "Run: python train_models.py --quick",
         **meta
     }
+
+
+@router.get("/ml/decision/{symbol}")
+async def ml_decision(
+    symbol: str,
+    timeframe: str = Query("15m", pattern="^(1m|3m|5m|15m|30m|1h|1d)$"),
+    current_user: dict = Depends(get_current_user),
+):
+    user_id = str(current_user["_id"])
+    sym = symbol.upper().strip()
+
+    try:
+        ml_res = await asyncio.get_event_loop().run_in_executor(None, _predict_sync, sym)
+        model_prob_up = float(ml_res["probability"]["up"]) / 100.0
+    except Exception:
+        model_prob_up = 0.5
+
+    (df_main, _), (df_1h, _), (df_1d, _), quote = await asyncio.gather(
+        fetch_candles(sym, timeframe=timeframe, lookback_days=10 if timeframe != "1d" else 365, user_id=user_id, persist=False),
+        fetch_candles(sym, timeframe="1h", lookback_days=30, user_id=user_id, persist=False),
+        fetch_candles(sym, timeframe="1d", lookback_days=180, user_id=user_id, persist=False),
+        fetch_live_quote_with_depth(sym, user_id=user_id),
+    )
+    if df_main is None or len(df_main) < 25:
+        raise HTTPException(404, f"Insufficient market data for {sym}")
+
+    ind = compute_all_indicators(df_main)
+    pats = analyze_patterns_on_df(df_main, timeframe=timeframe)
+    mtf = analyze_multi_timeframe({timeframe: df_main, "1h": df_1h, "1d": df_1d})
+    reg = classify_market_regime(df_main)
+    ens_cfg = load_ensemble_config()
+
+    decision = synthesize_ai_decision(
+        symbol=sym,
+        model_prob_up=model_prob_up,
+        ind=ind,
+        pattern_summary=pats,
+        mtf_summary=mtf,
+        regime_summary=reg,
+        quote=quote,
+        calibrated=bool(ens_cfg.get("calibrated", False)),
+    )
+
+    try:
+        db = get_db()
+        await db.model_predictions.insert_one({
+            **decision,
+            "user_id": user_id,
+            "timeframe": timeframe,
+            "model_version": ens_cfg.get("calibrated_on", "baseline"),
+            "predicted_at": datetime.utcnow(),
+        })
+    except Exception:
+        pass
+
+    return decision

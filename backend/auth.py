@@ -6,6 +6,7 @@ from jose import JWTError, jwt # type: ignore
 from datetime import datetime, timedelta
 from typing import Optional, Any
 import os
+import secrets
 from database import get_db
 from bson import ObjectId # type: ignore
 from starlette.concurrency import run_in_threadpool # type: ignore
@@ -13,7 +14,7 @@ from starlette.concurrency import run_in_threadpool # type: ignore
 router = APIRouter()
 security = HTTPBearer()
 
-SECRET_KEY = os.getenv("SECRET_KEY", "marketpulse-super-secret-key-2024-change-in-production")
+SECRET_KEY = os.getenv("SECRET_KEY") or secrets.token_urlsafe(32)
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 1440  # 24 hours
 

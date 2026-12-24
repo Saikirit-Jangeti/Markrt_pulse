@@ -1,4 +1,4 @@
-﻿fastapi==0.109.0
+fastapi==0.109.0
 uvicorn[standard]==0.27.0
 motor==3.3.2
 pymongo==4.6.1
@@ -21,3 +21,6 @@ xgboost
 scikit-learn 
 tensorflow
 joblib
+growwapi
+pytz
+pytest

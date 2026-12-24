@@ -3,7 +3,7 @@ import { useAuth } from '../context/AuthContext';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   LayoutDashboard, Compass, Briefcase, Star,
-  Lightbulb, UserCircle, LogOut, Zap, ScanLine, BrainCircuit
+  Lightbulb, UserCircle, LogOut, Zap, ScanLine, BrainCircuit, Bot, Wallet, History, Settings
 } from 'lucide-react';
 
 export default function Layout() {
@@ -18,7 +18,11 @@ export default function Layout() {
     { to: '/advisor',       icon: Lightbulb,       label: 'AI Advisor'   },
     { to: '/intraday',      icon: Zap,             label: 'Intraday',    isNew: true },
     { to: '/chart-scanner', icon: ScanLine,        label: 'Chart Scan',  isNew: true },
-    { to: '/ml-predictor',  icon: BrainCircuit,    label: 'ML Predict',  isNew: true },  // ← NEW
+    { to: '/ml-predictor',  icon: BrainCircuit,    label: 'ML Predict',  isNew: true },
+    { to: '/auto-trader',   icon: Bot,             label: 'Auto Trader', isNew: true },
+    { to: '/wallet',        icon: Wallet,          label: 'Wallet & Groww', isNew: true },
+    { to: '/history',       icon: History,         label: 'Trade History' },
+    { to: '/settings',      icon: Settings,        label: 'Settings' },
   ];
 
   const mobileNavItems = navItems.slice(0, 5);

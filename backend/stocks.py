@@ -8,14 +8,7 @@ from datetime import datetime, timedelta
 
 # helper copied from admin.scheduler for market hours
 
-def _is_market_open(now_utc: datetime = None) -> bool:
-    now = now_utc or datetime.utcnow()
-    ist = now + timedelta(hours=5, minutes=30)
-    weekday = ist.weekday()
-    ist_minutes = ist.hour * 60 + ist.minute
-    market_open = 9 * 60 + 15
-    market_close = 15 * 60 + 30
-    return weekday < 5 and market_open <= ist_minutes <= market_close
+from market_data import is_nse_market_open as _is_market_open
 import asyncio
 import pandas as pd
 import yfinance as yf

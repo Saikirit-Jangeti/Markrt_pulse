@@ -70,9 +70,117 @@ export const intradayAPI = {
 
 // ── ML Prediction API ← NEW ──────────────────────────────────
 export const mlAPI = {
-  predict:      (symbol)  => api.get(`/ml/predict/${symbol}`),
-  predictBatch: (symbols) => api.post('/ml/predict/batch', { symbols }),
-  status:       ()        => api.get('/ml/status'),
+  predict:      (symbol)                 => api.get(`/ml/predict/${symbol}`),
+  predictBatch: (symbols)                => api.post('/ml/predict/batch', { symbols }),
+  decision:     (symbol, tf = '15m')     => api.get(`/ml/decision/${symbol}`, { params: { timeframe: tf } }),
+  status:       ()                       => api.get('/ml/status'),
+};
+
+export const brokerAPI = {
+  status:           ()     => api.get('/broker/status'),
+  connect:          (data) => api.post('/broker/groww/connect', data),
+  disconnect:       ()     => api.post('/broker/groww/disconnect'),
+  sync:             ()     => api.get('/broker/groww/sync'),
+  reconcile:        ()     => api.post('/broker/reconcile'),
+  compliance:       ()     => api.get('/broker/compliance'),
+  updateCompliance: (data) => api.post('/broker/compliance', data),
+  orders:           ()     => api.get('/broker/orders'),
+  cancelOrder:      (orderId) => api.post(`/broker/orders/${orderId}/cancel`),
+  modifyOrder:      (orderId, data) => api.post(`/broker/orders/${orderId}/modify`, data),
+  sellPosition:     (data) => api.post('/broker/positions/sell', data),
+  quote:            (sym)  => api.get(`/broker/quote/${sym}`),
+};
+
+export const healthAPI = {
+  get: () => api.get('/health'),
+};
+
+export const walletAPI = {
+  get: () => api.get('/wallet'),
+};
+
+export const marketDataAPI = {
+  status:  ()                    => api.get('/market-data/status'),
+  indices: ()                    => api.get('/market-data/indices'),
+  candles: (symbol, tf = '5m')   => api.get(`/market-data/candles/${symbol}`, { params: { timeframe: tf } }),
+};
+
+export const scannerAPI = {
+  opportunities: (params) => api.get('/scanner/opportunities', { params }),
+};
+
+export const patternsAPI = {
+  get: (symbol, tf = '5m') => api.get(`/patterns/${symbol}`, { params: { timeframe: tf } }),
+};
+
+export const regimeAPI = {
+  get: (symbol, tf = '15m') => api.get(`/market-regime/${symbol}`, { params: { timeframe: tf } }),
+};
+
+export const strategiesAPI = {
+  list:        ()                  => api.get('/strategies'),
+  evaluate:    (symbol, tf = '5m') => api.get(`/strategies/evaluate/${symbol}`, { params: { timeframe: tf } }),
+  performance: ()                  => api.get('/strategies/performance'),
+};
+
+export const riskAPI = {
+  status:          ()                  => api.get('/risk/status'),
+  getConfig:       ()                  => api.get('/risk/config'),
+  updateConfig:    (data)              => api.put('/risk/config', data),
+  pause:           ()                  => api.post('/risk/pause'),
+  resume:          ()                  => api.post('/risk/resume'),
+  killSwitch:      ()                  => api.post('/risk/kill-switch'),
+  resetKillSwitch: (authorize = true)  => api.post('/risk/reset-kill-switch', { authorize_restart: authorize }),
+  events:          ()                  => api.get('/risk/events'),
+};
+
+export const backtestAPI = {
+  run:     (data)   => api.post('/backtest/run', data, { timeout: 120000 }),
+  results: (symbol) => api.get('/backtest/results', { params: symbol ? { symbol } : {} }),
+};
+
+export const paperAPI = {
+  status:      ()        => api.get('/paper/status'),
+  updateCfg:   (data)    => api.put('/paper/config', data),
+  start:       ()        => api.post('/auto-trader/paper/start'),
+  stop:        ()        => api.post('/auto-trader/paper/stop'),
+  runCycle:    ()        => api.post('/paper/run-cycle'),
+  order:       (data)    => api.post('/paper/order', data),
+  close:       (tradeId) => api.post(`/paper/close/${tradeId}`),
+  positions:   ()        => api.get('/paper/positions'),
+  history:     ()        => api.get('/paper/history'),
+  performance: ()        => api.get('/paper/performance'),
+};
+
+export const alertsAPI = {
+  list:     (limit = 50) => api.get('/alerts/notifications', { params: { limit } }),
+  markRead: (id)         => api.post(`/alerts/read/${id}`),
+  config:   (data)       => api.put('/alerts/config', data),
+};
+
+export const autoTraderAPI = {
+  status:           ()        => api.get('/auto-trader/status'),
+  getConfig:        ()        => api.get('/auto-trader/config'),
+  updateConfig:     (data)    => api.put('/auto-trader/config', data),
+  toggle:           (enabled) => api.post('/auto-trader/toggle', { enabled }),
+  setMode:          (operating_mode, confirm_live_trading = false) =>
+    api.post('/auto-trader/mode', { operating_mode, confirm_live_trading }),
+  liveEnable:       (confirm) => api.post('/auto-trader/live/enable', { confirm_live_trading: confirm }),
+  liveDisable:      ()        => api.post('/auto-trader/live/disable'),
+  pause:            ()        => api.post('/auto-trader/pause'),
+  resume:           ()        => api.post('/auto-trader/resume'),
+  emergency:        ()        => api.post('/auto-trader/emergency'),
+  killSwitch:       ()        => api.post('/auto-trader/kill-switch'),
+  getOpportunities: ()        => api.get('/auto-trader/opportunities'),
+  runCycle:         ()        => api.post('/auto-trader/run-cycle'),
+  getTrades:        ()        => api.get('/auto-trader/trades'),
+  positions:        ()        => api.get('/auto-trader/positions'),
+  orders:           ()        => api.get('/auto-trader/orders'),
+  tradeHistory:     ()        => api.get('/auto-trader/trade-history'),
+  stopLossHistory:  ()        => api.get('/auto-trader/stop-loss-history'),
+  getLogs:          ()        => api.get('/auto-trader/logs'),
+  manualOrder:      (data)    => api.post('/auto-trader/manual-order', data),
+  closeTrade:       (tradeId) => api.post(`/auto-trader/close/${tradeId}`),
 };
 
 export default api;

@@ -358,7 +358,7 @@ export default function ChartScanner() {
                   No significant chart patterns detected
                 </div>
               :(result.patterns||[]).map((pat,i)=>(
-                <div key={i} style={{background:'#111827',border:`1px solid ${sigBorder(pat.signal)}`,
+                <div key={i} style={{border:`1px solid ${sigBorder(pat.signal)}`,
                   borderRadius:12,padding:16,marginBottom:10,background:sigBg(pat.signal)}}>
                   <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-start',flexWrap:'wrap',gap:8}}>
                     <div>

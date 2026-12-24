@@ -33,6 +33,31 @@ async def init_indexes(database):
         [("user_id", ASCENDING), ("symbol", ASCENDING)]
     )
 
+    await database.broker_accounts.create_index(
+        [("user_id", ASCENDING), ("broker", ASCENDING)], unique=True
+    )
+    await database.wallets.create_index("user_id", unique=True)
+    await database.wallet_transactions.create_index([("user_id", ASCENDING), ("created_at", ASCENDING)])
+    await database.auto_trader_configs.create_index("user_id", unique=True)
+    await database.auto_trades.create_index([("user_id", ASCENDING), ("status", ASCENDING)])
+    await database.auto_trades.create_index([("user_id", ASCENDING), ("internal_trade_id", ASCENDING)])
+    await database.auto_trade_logs.create_index([("user_id", ASCENDING), ("created_at", ASCENDING)])
+    await database.broker_orders.create_index([("user_id", ASCENDING), ("order_reference_id", ASCENDING)], unique=True)
+    await database.broker_orders.create_index([("user_id", ASCENDING), ("idempotency_key", ASCENDING)])
+    await database.broker_orders.create_index([("user_id", ASCENDING), ("state", ASCENDING)])
+    await database.stop_loss_history.create_index([("user_id", ASCENDING), ("trade_id", ASCENDING)])
+    await database.risk_configs.create_index("user_id", unique=True)
+    await database.risk_events.create_index([("user_id", ASCENDING), ("created_at", ASCENDING)])
+    await database.market_data.create_index([("symbol", ASCENDING), ("timeframe", ASCENDING), ("timestamp", ASCENDING)], unique=True)
+    await database.pattern_detections.create_index([("symbol", ASCENDING), ("timeframe", ASCENDING), ("detected_at", ASCENDING)])
+    await database.model_predictions.create_index([("symbol", ASCENDING), ("predicted_at", ASCENDING)])
+    await database.strategy_signals.create_index([("symbol", ASCENDING), ("created_at", ASCENDING)])
+    await database.strategy_performance.create_index([("strategy_id", ASCENDING), ("timeframe", ASCENDING)])
+    await database.paper_configs.create_index("user_id", unique=True)
+    await database.paper_trades.create_index([("user_id", ASCENDING), ("status", ASCENDING)])
+    await database.alerts_history.create_index([("user_id", ASCENDING), ("created_at", ASCENDING)])
+    await database.alert_configs.create_index("user_id", unique=True)
+
 
 # ─────────────────────────────────────────────
 # CONNECT DATABASE (FIXED)

@@ -29,11 +29,7 @@ def add_log(level: str, message: str):
         logger.info(message)
 
 
-def _is_market_open(now_utc=None) -> bool:
-    now = now_utc or datetime.utcnow()
-    ist = now + timedelta(hours=5, minutes=30)
-    ist_minutes = ist.hour * 60 + ist.minute
-    return ist.weekday() < 5 and (9 * 60 + 15) <= ist_minutes <= (15 * 60 + 30)
+from market_data import is_nse_market_open as _is_market_open
 
 
 # ─── Core stock update function ──────────────────────────────────────────────

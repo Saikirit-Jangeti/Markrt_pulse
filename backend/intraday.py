@@ -5,8 +5,10 @@ import numpy as np
 import pandas as pd
 import requests
 import pytz
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends
 from datetime import datetime
+from auth import get_current_user
+from market_data import is_nse_market_open as _is_market_open
 
 warnings.filterwarnings("ignore")
 
@@ -40,13 +42,6 @@ def _nse(symbol: str) -> str:
     if s.startswith("^"):
         return s
     return s.replace(".NS", "") + ".NS"
-
-def _is_market_open() -> bool:
-    now = datetime.now(IST)
-    if now.weekday() >= 5:
-        return False
-    h, m = now.hour, now.minute
-    return (h > 9 or (h == 9 and m >= 15)) and (h < 15 or (h == 15 and m <= 30))
 
 # ── Fetch OHLCV via direct Yahoo v8 API ──────────────────────
 def _fetch_ohlcv(ticker: str, interval: str = "5m") -> pd.DataFrame:
@@ -421,7 +416,7 @@ def _analyze(symbol: str, interval: str = "5m", use_ai: bool = True) -> dict:
 
 # ── API routes ────────────────────────────────────────────────
 @router.get("/intraday/{symbol}")
-async def get_intraday(symbol: str, interval: str = "5m", ai: bool = True):
+async def get_intraday(symbol: str, interval: str = "5m", ai: bool = True, current_user: dict = Depends(get_current_user)):
     if interval not in ["1m","2m","5m","15m","30m","60m"]:
         raise HTTPException(400, "interval must be: 1m, 2m, 5m, 15m, 30m, 60m")
     try:
@@ -435,7 +430,7 @@ async def get_intraday(symbol: str, interval: str = "5m", ai: bool = True):
 
 
 @router.post("/intraday/batch")
-async def batch_intraday(payload: dict):
+async def batch_intraday(payload: dict, current_user: dict = Depends(get_current_user)):
     symbols  = payload.get("symbols", [])[:10]
     interval = payload.get("interval", "5m")
     ai       = payload.get("ai", False)   # AI off for batch (speed)
@@ -451,7 +446,7 @@ async def batch_intraday(payload: dict):
 
 
 @router.get("/intraday/{symbol}/options")
-async def get_options(symbol: str):
+async def get_options(symbol: str, current_user: dict = Depends(get_current_user)):
     try:
         loop   = asyncio.get_event_loop()
         result = await loop.run_in_executor(None, _analyze, symbol, "15m", True)

@@ -2,8 +2,9 @@
 # pip install groq
 
 import os, json, re, base64
-from fastapi import APIRouter, UploadFile, File, HTTPException
+from fastapi import APIRouter, UploadFile, File, HTTPException, Depends
 from datetime import datetime
+from auth import get_current_user
 
 router     = APIRouter()
 GROQ_KEY   = os.getenv("GROQ_API_KEY", "")
@@ -139,7 +140,7 @@ def _call_groq_vision(image_bytes: bytes, mime: str) -> str:
 
 
 @router.post("/analyze-chart")
-async def analyze_chart(file: UploadFile = File(...)):
+async def analyze_chart(file: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
     if not GROQ_KEY:
         raise HTTPException(500, "GROQ_API_KEY not set in backend/.env")
     if not file.content_type.startswith("image/"):

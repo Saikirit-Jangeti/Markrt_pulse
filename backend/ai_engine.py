@@ -6,6 +6,7 @@ from typing import Optional, Dict, Any
 import logging
 import asyncio
 import json
+from indicators import rsi as _calc_rsi_series
 
 logger = logging.getLogger(__name__)
 
@@ -61,15 +62,12 @@ def get_nse_symbol(symbol: str) -> str:
     return symbol
 
 def calculate_rsi(prices: pd.Series, period: int = 14) -> float:
-    """Calculate RSI"""
+    """Calculate RSI safely via shared indicators module."""
     if len(prices) <= period:
-        return 50.0  # Default neutral RSI if not enough data
-    delta = prices.diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-    rs = gain / loss
-    rsi = 100 - (100 / (1 + rs))
-    return round(float(rsi.iloc[-1]), 2) if not pd.isna(rsi.iloc[-1]) else 50.0
+        return 50.0
+    series = _calc_rsi_series(prices, period=period)
+    val = series.iloc[-1]
+    return round(float(val), 2) if not pd.isna(val) else 50.0
 
 def calculate_macd(prices: pd.Series) -> Dict[str, float]:
     """Calculate MACD"""

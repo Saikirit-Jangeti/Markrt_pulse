@@ -443,29 +443,33 @@ def download_all(symbols: list) -> list:
 
 def train_xgboost(all_dfs):
     from sklearn.preprocessing import StandardScaler
-    from sklearn.model_selection import train_test_split
-    from sklearn.metrics import accuracy_score, classification_report
+    from sklearn.metrics import accuracy_score, classification_report, log_loss, brier_score_loss
     import xgboost as xgb
 
     print("\n" + "="*55)
-    print(f"  Phase 2: XGBoost  ({len(all_dfs)} stocks)")
+    print(f"  Phase 2: XGBoost Chronological Train ({len(all_dfs)} stocks)")
     print("="*55)
 
-    X_all, y_all = [], []
-    for df in all_dfs:
-        X_all.append(df[FEATURE_COLS].values)
-        y_all.append(df["target"].values)
+    # Strict chronological split per stock (70% train / 15% val / 15% test) — zero future leakage
+    tr_dfs, va_dfs, te_dfs = split_dfs_chronologically(all_dfs, train_frac=0.70, val_frac=0.15)
+    X_tr_raw = np.vstack([d[FEATURE_COLS].values for d in tr_dfs]).astype(np.float64)
+    y_tr = np.concatenate([d["target"].values for d in tr_dfs])
+    X_va_raw = np.vstack([d[FEATURE_COLS].values for d in va_dfs]).astype(np.float64)
+    y_va = np.concatenate([d["target"].values for d in va_dfs])
+    X_te_raw = np.vstack([d[FEATURE_COLS].values for d in te_dfs]).astype(np.float64)
+    y_te = np.concatenate([d["target"].values for d in te_dfs])
 
-    X = clean_array(np.vstack(X_all).astype(np.float64))
-    y = np.concatenate(y_all)
-    valid = np.isfinite(X).all(axis=1)
-    X, y  = X[valid], y[valid]
-    print(f"Dataset: {len(X):,} rows")
+    # Fit medians and StandardScaler ONLY on training split
+    train_medians = np.nanmedian(np.where(np.isinf(X_tr_raw), np.nan, X_tr_raw), axis=0)
+    X_tr = clean_array_with_medians(X_tr_raw, train_medians)
+    X_va = clean_array_with_medians(X_va_raw, train_medians)
+    X_te = clean_array_with_medians(X_te_raw, train_medians)
 
-    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.15, random_state=42)
     scaler = StandardScaler()
     X_tr_s = scaler.fit_transform(X_tr)
+    X_va_s = scaler.transform(X_va)
     X_te_s = scaler.transform(X_te)
+    print(f"Chronological rows -> Train: {len(X_tr):,} | Val: {len(X_va):,} | Test: {len(X_te):,}")
 
     model = xgb.XGBClassifier(
         n_estimators=500, max_depth=6, learning_rate=0.03,
@@ -473,28 +477,63 @@ def train_xgboost(all_dfs):
         min_child_weight=5, gamma=0.1, reg_alpha=0.1, reg_lambda=1.0,
         eval_metric="logloss", random_state=42, n_jobs=-1,
     )
-    model.fit(X_tr_s, y_tr, eval_set=[(X_te_s, y_te)], verbose=100)
+    model.fit(X_tr_s, y_tr, eval_set=[(X_va_s, y_va)], verbose=100)
 
-    acc = accuracy_score(y_te, model.predict(X_te_s))
-    print(f"\n✅ XGBoost Accuracy: {acc*100:.2f}%")
-    print(classification_report(y_te, model.predict(X_te_s), target_names=["DOWN","UP"]))
+    te_probs = model.predict_proba(X_te_s)[:, 1]
+    acc = accuracy_score(y_te, (te_probs >= 0.5).astype(int))
+    brier = float(brier_score_loss(y_te, te_probs))
+    print(f"\n✅ XGBoost Out-of-Sample Accuracy: {acc*100:.2f}% | Brier: {brier:.4f}")
+    print(classification_report(y_te, (te_probs >= 0.5).astype(int), target_names=["DOWN","UP"]))
 
-    joblib.dump(model,  MODELS_DIR / "xgb_model.pkl")
-    joblib.dump(scaler, MODELS_DIR / "scaler.pkl")
-    with open(MODELS_DIR / "feature_names.json", "w") as f:
-        json.dump(FEATURE_COLS, f)
+    # Only replace existing model if out-of-sample accuracy improves or no baseline exists
+    prev_acc = 0.0
+    if (MODELS_DIR / "meta.json").exists():
+        try:
+            with open(MODELS_DIR / "meta.json") as f:
+                prev_acc = float(json.load(f).get("xgb_accuracy", 0.0))
+        except Exception:
+            prev_acc = 0.0
 
-    meta = {
-        "trained_on":   datetime.now().isoformat(),
-        "n_stocks":     len(all_dfs),
-        "n_samples":    len(X),
-        "xgb_accuracy": round(acc * 100, 2),
-    }
-    with open(MODELS_DIR / "meta.json", "w") as f:
-        json.dump(meta, f, indent=2)
+    if not (MODELS_DIR / "xgb_model.pkl").exists() or (acc * 100.0) >= prev_acc:
+        joblib.dump(model, MODELS_DIR / "xgb_model.pkl")
+        joblib.dump(scaler, MODELS_DIR / "scaler.pkl")
+        with open(MODELS_DIR / "feature_names.json", "w") as f:
+            json.dump(FEATURE_COLS, f)
+        meta = {
+            "trained_on": datetime.now().isoformat(),
+            "n_stocks": len(all_dfs),
+            "n_samples": len(X_tr) + len(X_va) + len(X_te),
+            "xgb_accuracy": round(acc * 100, 2),
+            "xgb_brier": round(brier, 4),
+            "split_method": "chronological_70_15_15",
+        }
+        with open(MODELS_DIR / "meta.json", "w") as f:
+            json.dump(meta, f, indent=2)
+        print("✅ Saved improved model → models/xgb_model.pkl")
+    else:
+        print(f"⚠ Kept existing xgb_model.pkl (existing {prev_acc:.2f}% > candidate {acc*100:.2f}%)")
 
-    print(f"✅ Saved → models/xgb_model.pkl")
     return scaler
+
+
+def split_dfs_chronologically(dfs, train_frac: float = 0.70, val_frac: float = 0.15):
+    tr_list, va_list, te_list = [], [], []
+    for df in dfs:
+        n = len(df)
+        i_tr = int(n * train_frac)
+        i_va = int(n * (train_frac + val_frac))
+        if i_tr > SEQ_LEN and i_va > i_tr and n > i_va:
+            tr_list.append(df.iloc[:i_tr])
+            va_list.append(df.iloc[i_tr:i_va])
+            te_list.append(df.iloc[i_va:])
+    return tr_list, va_list, te_list
+
+
+def clean_array_with_medians(X: np.ndarray, col_medians: np.ndarray) -> np.ndarray:
+    X = np.where(np.isinf(X), np.nan, X)
+    inds = np.where(np.isnan(X))
+    X[inds] = np.take(col_medians, inds[1])
+    return np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 # ── LSTM ──────────────────────────────────────────────────────
@@ -540,12 +579,12 @@ def train_lstm(all_dfs, scaler):
 
     ckpt = str(MODELS_DIR / "lstm_checkpoint.keras")
 
-    print("  Building sequences...")
-    X, y = build_sequences(all_dfs, scaler)
-    split = int(len(X) * 0.85)
-    X_tr, X_te = X[:split], X[split:]
-    y_tr, y_te = y[:split], y[split:]
-    print(f"  Train: {len(X_tr):,}  |  Test: {len(X_te):,}  |  Shape: {X_tr.shape}")
+    print("  Building chronological sequences...")
+    tr_dfs, va_dfs, te_dfs = split_dfs_chronologically(all_dfs, train_frac=0.70, val_frac=0.15)
+    X_tr, y_tr = build_sequences(tr_dfs, scaler)
+    X_va, y_va = build_sequences(va_dfs, scaler)
+    X_te, y_te = build_sequences(te_dfs, scaler)
+    print(f"  Train: {len(X_tr):,}  |  Val: {len(X_va):,}  |  Test: {len(X_te):,}  |  Shape: {X_tr.shape}")
 
     n_feat = X_tr.shape[2]
 
@@ -576,7 +615,7 @@ def train_lstm(all_dfs, scaler):
 
     model.fit(
         X_tr, y_tr, epochs=EPOCHS, batch_size=BATCH_SIZE,
-        validation_data=(X_te, y_te),
+        validation_data=(X_va, y_va),
         callbacks=[
             EarlyStopping(patience=6, restore_best_weights=True, monitor="val_accuracy"),
             ReduceLROnPlateau(factor=0.5, patience=3, monitor="val_loss"),
@@ -585,7 +624,22 @@ def train_lstm(all_dfs, scaler):
     )
 
     _, acc = model.evaluate(X_te, y_te, verbose=0)
-    print(f"\n✅ LSTM Accuracy: {acc*100:.2f}%")
+    print(f"\n✅ LSTM Out-of-Sample Accuracy: {acc*100:.2f}%")
+
+    # Out-of-sample ensemble weight optimization + Platt probability calibration on validation split
+    try:
+        from ml_engine import optimize_ensemble_and_fit_calibration
+        xgb_model = joblib.load(MODELS_DIR / "xgb_model.pkl")
+        xgb_va_p = xgb_model.predict_proba(X_va[:, -1, :])[:, 1]
+        lstm_va_p = model.predict(X_va, verbose=0).reshape(-1)
+        xgb_te_p = xgb_model.predict_proba(X_te[:, -1, :])[:, 1]
+        lstm_te_p = model.predict(X_te, verbose=0).reshape(-1)
+        ens_cfg = optimize_ensemble_and_fit_calibration(xgb_va_p, lstm_va_p, y_va, xgb_te_p, lstm_te_p, y_te)
+        with open(MODELS_DIR / "ensemble_config.json", "w") as f:
+            json.dump(ens_cfg, f, indent=2)
+        print(f"✅ Saved calibrated ensemble weights → models/ensemble_config.json (w_xgb={ens_cfg['w_xgb']}, w_lstm={ens_cfg['w_lstm']})")
+    except Exception as e:
+        print(f"⚠ Ensemble calibration skipped: {e}")
 
     save_path = str(MODELS_DIR / "lstm_model.keras")
     try:

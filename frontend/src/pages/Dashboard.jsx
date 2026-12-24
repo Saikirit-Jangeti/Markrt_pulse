@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { stockAPI } from '../services/api';
+import { stockAPI, walletAPI, autoTraderAPI, riskAPI, paperAPI } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import StockCard from '../components/StockCard';
 import { useLivePrices } from '../hooks/Useliveprices';
@@ -212,22 +212,41 @@ export default function Dashboard() {
   const navigate = useNavigate();
   const [overview, setOverview]   = useState(null);
   const [stocks, setStocks]       = useState([]);
+  const [brokerWallet, setBrokerWallet] = useState(null);
+  const [autoStatus, setAutoStatus] = useState(null);
+  const [riskStatus, setRiskStatus] = useState(null);
+  const [paperStatus, setPaperStatus] = useState(null);
   const [loading, setLoading]     = useState(true);
   const [showAddMoney, setShowAddMoney] = useState(false);
 
   const fetchData = useCallback(async () => {
     try {
+      // Load core stock overview immediately so Dashboard renders without waiting on broker/risk
       const [overviewRes, stocksRes] = await Promise.all([
         stockAPI.getOverview(),
         stockAPI.getAll({ limit: 12 }),
       ]);
       setOverview(overviewRes.data);
-      setStocks(stocksRes.data.stocks);
+      setStocks(stocksRes.data.stocks || []);
     } catch (err) {
       console.error('Dashboard fetch error:', err);
     } finally {
       setLoading(false);
     }
+
+    // Hydrate optional broker/mode/risk badges asynchronously in the background
+    Promise.allSettled([
+      walletAPI.get(),
+      autoTraderAPI.status(),
+      riskAPI.status(),
+      paperAPI.status(),
+    ]).then((results) => {
+      const val = (i) => (results[i].status === 'fulfilled' ? results[i].value.data : null);
+      setBrokerWallet(val(0));
+      setAutoStatus(val(1));
+      setRiskStatus(val(2));
+      setPaperStatus(val(3));
+    });
   }, []);
 
   useEffect(() => { fetchData(); }, [fetchData]);
@@ -252,34 +271,55 @@ export default function Dashboard() {
   return (
     <div className="space-y-8 pb-10">
 
-      {/* Balance Card */}
+      {/* Live Broker, Mode & Trading Overview */}
       <section>
         <div className="card bg-gradient-to-br from-surface to-bg border-border relative overflow-hidden p-6 md:p-8">
           <div className="absolute top-0 right-0 w-64 h-64 bg-primary/5 rounded-full blur-3xl -mr-20 -mt-20 pointer-events-none" />
           <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 relative z-10">
             <div>
-              <p className="text-sm font-medium text-text-secondary mb-2 flex items-center gap-2">
-                <PieChart size={16} /> Available Balance
-              </p>
-              <motion.h2 key={balance} initial={{ opacity: 0.7 }} animate={{ opacity: 1 }}
+              <div className="flex flex-wrap items-center gap-2 mb-2">
+                <p className="text-sm font-medium text-text-secondary flex items-center gap-2">
+                  <PieChart size={16} />
+                  {brokerWallet?.connected ? 'Live Groww Available Funds' : 'Paper / App Balance'}
+                </p>
+                <span className={`px-2 py-0.5 text-[10px] font-bold rounded-full border ${
+                  brokerWallet?.connected && !brokerWallet?.token_expired
+                    ? 'bg-buy-dim border-buy/30 text-buy'
+                    : 'bg-surface border-border text-text-secondary'
+                }`}>
+                  {brokerWallet?.connected ? (brokerWallet?.token_expired ? 'GROWW TOKEN EXPIRED' : 'GROWW CONNECTED') : 'GROWW DISCONNECTED'}
+                </span>
+                <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-primary-dim border border-primary/30 text-primary uppercase">
+                  Mode: {autoStatus?.live_enabled ? 'LIVE' : paperStatus?.config?.enabled ? 'PAPER' : (autoStatus?.operating_mode || 'ANALYSIS')}
+                </span>
+              </div>
+              <motion.h2 key={brokerWallet?.wallet?.clear_cash ?? balance} initial={{ opacity: 0.7 }} animate={{ opacity: 1 }}
                 className="text-4xl md:text-5xl font-bold tracking-tight text-white font-mono">
-                ₹{balance.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                ₹{Number(brokerWallet?.connected ? (brokerWallet?.wallet?.clear_cash ?? 0) : balance).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </motion.h2>
-              <div className="flex items-center gap-2 mt-3">
-                <div className={`flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold
+              <div className="flex flex-wrap items-center gap-3 mt-3 text-xs text-text-secondary">
+                <div className={`flex items-center gap-1 px-2.5 py-1 rounded-full font-bold
                   ${isLive ? 'bg-buy-dim text-buy' : 'bg-surface text-text-secondary'}`}>
                   <div className={`w-1.5 h-1.5 rounded-full ${isLive ? 'bg-buy animate-pulse' : 'bg-text-secondary'}`} />
                   {isLive ? 'Live Prices' : 'Loading prices...'}
                 </div>
-                {balance === 0 && <span className="text-xs text-text-secondary">Add money to start trading</span>}
+                <span>Open Positions: <strong className="text-white font-mono">{riskStatus?.metrics?.open_positions_count ?? 0}</strong></span>
+                <span>Used Margin: <strong className="text-white font-mono">₹{Number(brokerWallet?.wallet?.net_margin_used ?? riskStatus?.metrics?.deployed_capital ?? 0).toLocaleString('en-IN')}</strong></span>
+                <span>Today P&amp;L: <strong className={`font-mono ${Number(riskStatus?.metrics?.daily_pnl ?? 0) >= 0 ? 'text-buy' : 'text-sell'}`}>₹{Number(riskStatus?.metrics?.daily_pnl ?? 0).toLocaleString('en-IN')}</strong></span>
               </div>
             </div>
-            <div className="flex gap-3">
-              <button onClick={() => setShowAddMoney(true)} className="btn-primary py-2.5 px-6 flex items-center gap-2">
-                <Plus size={18} /> Add Money
+            <div className="flex flex-wrap gap-3">
+              <button onClick={() => navigate('/auto-trader')} className="btn-primary py-2.5 px-5 flex items-center gap-2">
+                Control Centre
               </button>
-              <button onClick={() => navigate('/portfolio')} className="btn-secondary py-2.5 px-6">
-                View Portfolio
+              <button onClick={() => navigate('/wallet')} className="btn-secondary py-2.5 px-5">
+                Groww Wallet
+              </button>
+              <button onClick={() => navigate('/portfolio')} className="btn-secondary py-2.5 px-5">
+                Portfolio
+              </button>
+              <button onClick={() => setShowAddMoney(true)} className="btn-secondary py-2.5 px-4 flex items-center gap-1.5">
+                <Plus size={16} /> App Top-up
               </button>
             </div>
           </div>
